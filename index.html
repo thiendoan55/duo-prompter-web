@@ -17,6 +17,9 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font:16px/1.4 ui-round
 #app{position:fixed;inset:0;display:flex;flex-direction:column}
 #stage{position:relative;flex:1;overflow:hidden}
 video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#view{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:none;background:#000}
+video.hide{opacity:0}
+select{font:16px inherit;color:#fff;background:#2c2c2e;border:0;border-radius:10px;min-height:40px;padding:0 10px}
 #prompt{position:absolute;left:0;right:0;top:0;height:50%;background:rgba(0,0,0,.55);overflow:hidden;touch-action:none;padding-top:env(safe-area-inset-top)}
 #text{position:absolute;left:0;right:0;padding:0 max(20px,env(safe-area-inset-left)) 0 max(28px,env(safe-area-inset-left));font-weight:600;white-space:pre-wrap;will-change:transform}
 #cue{position:absolute;left:6px;width:0;height:0;border:8px solid transparent;border-left:12px solid var(--cue)}
@@ -55,6 +58,7 @@ input[type=checkbox]{width:24px;height:24px;accent-color:var(--cue)}
 <div id="app">
   <div id="stage">
     <video id="cam" autoplay playsinline muted></video>
+    <canvas id="view"></canvas>
     <div id="err"><p>Tap the ⟲ button below and allow camera and microphone access. If you said no before, go to Settings &gt; Apps &gt; Safari &gt; Camera.</p></div>
     <div id="prompt" aria-label="Script. Tap to start or pause, drag to move."><div id="cue"></div><div id="text"></div></div>
     <div id="count"></div>
@@ -85,6 +89,8 @@ input[type=checkbox]{width:24px;height:24px;accent-color:var(--cue)}
   <label>Speed <input type="range" id="speed" min="10" max="160" step="1"></label>
   <label>Mirror text (glass rigs) <input type="checkbox" id="mirror"></label>
   <label>3 second countdown <input type="checkbox" id="cd"></label>
+  <label>Video shape <select id="orient"><option value="auto">Auto (follows phone)</option><option value="portrait">Portrait 9:16</option><option value="landscape">Landscape 16:9</option></select></label>
+  <p class="note">Portrait and Landscape keep that shape whichever way you hold the phone. For the sharpest landscape video, hold the phone sideways; landscape from an upright phone is cropped from the middle. Turn on Rotation Lock in Control Center to stop the screen flipping.</p>
   <p class="note">This is a web preview of the Duo Prompter app. It uses whichever front camera faces the screen you're on. The native app adds the outer-screen mode with the rear camera when the phone is open.</p>
 </div></div>
 
@@ -107,7 +113,7 @@ const store = {
 };
 const s = {
   script: store.get('script', SAMPLE), size: store.get('size', 34), speed: store.get('speed', 45),
-  mirror: store.get('mirror', false), cd: store.get('cd', true)
+  mirror: store.get('mirror', false), cd: store.get('cd', true), orient: store.get('orient', 'auto')
 };
 
 const text = $('text'), prompt = $('prompt'), cue = $('cue');
@@ -160,6 +166,7 @@ async function startCamera() {
     });
     video.srcObject = stream;
     video.style.transform = facing === 'user' ? 'scaleX(-1)' : 'none';
+    applyOrient();
     $('err').style.display = 'none';
   } catch (e) {
     $('err').style.display = 'grid';
@@ -170,6 +177,29 @@ $('bCam').onclick = () => {
   if (stream) facing = facing === 'user' ? 'environment' : 'user';
   startCamera();
 };
+
+// Fixed video shape: crop the camera into a canvas, show it and record it.
+const view = $('view'), vctx = view.getContext('2d');
+let drawing = 0;
+function applyOrient() {
+  const fixed = s.orient !== 'auto';
+  if (fixed) { view.width = s.orient === 'portrait' ? 1080 : 1920; view.height = s.orient === 'portrait' ? 1920 : 1080; }
+  view.style.display = fixed ? 'block' : 'none';
+  view.style.transform = facing === 'user' ? 'scaleX(-1)' : 'none';
+  video.classList.toggle('hide', fixed);
+  cancelAnimationFrame(drawing);
+  if (fixed) drawing = requestAnimationFrame(drawFrame);
+}
+function drawFrame() {
+  const sw = video.videoWidth, sh = video.videoHeight, W = view.width, H = view.height;
+  if (sw && sh) {
+    const a = W / H;
+    let cw = sw, ch = sh;
+    if (sw / sh > a) cw = sh * a; else ch = sw / a;
+    vctx.drawImage(video, (sw - cw) / 2, (sh - ch) / 2, cw, ch, 0, 0, W, H);
+  }
+  if (s.orient !== 'auto') drawing = requestAnimationFrame(drawFrame);
+}
 
 function status(msg, cls) { const el = $('status'); el.className = cls || ''; el.textContent = msg || ''; }
 function flash(msg) { status(msg, 'msg'); setTimeout(() => { if (!recorder) status(''); }, 4000); }
@@ -183,7 +213,11 @@ function beginTake() {
   if (!stream) { flash('Start the camera first'); return; }
   const type = pickType();
   chunks = [];
-  recorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  let src = stream;
+  if (s.orient !== 'auto') {
+    src = new MediaStream([...view.captureStream(30).getVideoTracks(), ...stream.getAudioTracks()]);
+  }
+  recorder = new MediaRecorder(src, type ? { mimeType: type } : undefined);
   recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   recorder.onstop = finish;
   recorder.start(1000);
@@ -250,6 +284,11 @@ for (const k of ['size', 'speed']) {
   $(k).value = s[k];
   $(k).oninput = e => { s[k] = +e.target.value; store.set(k, s[k]); render(); };
 }
+$('orient').value = s.orient;
+$('orient').onchange = e => {
+  if (recorder) { e.target.value = s.orient; flash('Stop recording to change the shape'); return; }
+  s.orient = e.target.value; store.set('orient', s.orient); applyOrient();
+};
 for (const k of ['mirror', 'cd']) {
   $(k).checked = s[k];
   $(k).onchange = e => { s[k] = e.target.checked; store.set(k, s[k]); render(); };
